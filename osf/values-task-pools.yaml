@@ -1,0 +1,70 @@
+# Apply after the environment values. Keep task.enabled during the legacy drain.
+task:
+  concurrency: 3
+  logLevel: INFO
+  maxTasksPerChild: 10
+
+taskPools:
+  enabled: true
+
+  # Existing Secret in the release namespace. Key host contains the
+  # authenticated RabbitMQ management HTTP(S) URL, including the OSF vhost.
+  rabbitmqSecretName: osf-keda-rabbitmq
+
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 1
+          podAffinityTerm:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/instance: "{{ .Release.Name }}"
+                osf.io/celery-task-pool: "true"
+
+  # Queue thresholds and shutdown timings are starting values for testing.
+  groups:
+    urgent:
+      queues: [OSF_HIGH]
+      scaleQueue: OSF_HIGH
+      minReplicas: 1
+      maxReplicas: 2
+      targetReadyMessagesPerPod: 1
+      terminationGracePeriodSeconds: 120
+      consumerPriorities:
+        OSF_HIGH_CONSUMER_PRIORITY: "10"
+
+    short:
+      queues: [OSF_SHORT, OSF_HIGH, OSF_EXTERNAL]
+      scaleQueue: OSF_SHORT
+      minReplicas: 1
+      maxReplicas: 4
+      targetReadyMessagesPerPod: 10
+      terminationGracePeriodSeconds: 120
+      consumerPriorities:
+        OSF_HIGH_CONSUMER_PRIORITY: "0"
+        OSF_SHORT_CONSUMER_PRIORITY: "0"
+
+    long:
+      queues: [OSF_LONG, OSF_DEFAULT]
+      scaleQueue: OSF_LONG
+      minReplicas: 1
+      maxReplicas: 3
+      targetReadyMessagesPerPod: 2
+      terminationGracePeriodSeconds: 2700
+      scaleDown:
+        stabilizationWindowSeconds: 900
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+
+    notifications:
+      queues: [OSF_NOTIFICATIONS, OSF_SHORT, OSF_EXTERNAL]
+      scaleQueue: OSF_NOTIFICATIONS
+      minReplicas: 1
+      maxReplicas: 3
+      targetReadyMessagesPerPod: 10
+      terminationGracePeriodSeconds: 120
+      consumerPriorities:
+        OSF_SHORT_CONSUMER_PRIORITY: "0"

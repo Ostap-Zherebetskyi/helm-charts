@@ -1,5 +1,9 @@
 {{- include "cos-common.statefulset" (dict "root" . "name" "task" "values" .Values.task) }}
-{{- include "cos-common.configmap"   (dict "root" . "name" "task" "values" .Values.task) }}
+{{- $taskConfig := deepCopy .Values.task }}
+{{- if (.Values.taskPools | default dict).enabled }}
+  {{- $_ := set $taskConfig "enabled" true }}
+{{- end }}
+{{- include "cos-common.configmap"   (dict "root" . "name" "task" "values" $taskConfig) }}
 {{- include "cos-common.hpa"         (dict "root" . "name" "task" "values" .Values.task) }}
 {{- include "cos-common.pdb"         (dict "root" . "name" "task" "values" .Values.task) }}
 {{- include "cos-common.pvc"         (dict "root" . "name" "task" "values" .Values.task) }}

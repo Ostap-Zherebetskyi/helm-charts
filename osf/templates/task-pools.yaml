@@ -1,0 +1,109 @@
+{{- $pools := .Values.taskPools | default dict }}
+{{- if $pools.enabled }}
+{{- $root := . }}
+{{- $authName := include "cos-common.fullname" (dict "root" . "name" "task-pools-rabbitmq") }}
+{{- $taskConfig := deepCopy .Values.task }}
+{{- $_ := set $taskConfig "enabled" true }}
+{{- $taskConfigChecksum := include "cos-common.componentChecksum" (dict "root" . "name" "task" "values" $taskConfig "resource" "configmap") }}
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: {{ $authName }}
+spec:
+  secretTargetRef:
+    - parameter: host
+      name: {{ required "taskPools.rabbitmqSecretName is required" $pools.rabbitmqSecretName | quote }}
+      key: host
+{{ range $group, $pool := $pools.groups }}
+{{- $component := printf "task-%s" $group }}
+{{- $values := omit (deepCopy $taskConfig) "fullnameOverride" "serviceName" "ordinals" }}
+{{- $context := dict "root" $root "name" $component "values" $values }}
+{{- $name := include "cos-common.fullname" $context }}
+{{- $_ := set $values "serviceName" $name }}
+{{- $_ := set $values "podManagementPolicy" "Parallel" }}
+{{- $_ := set $values "terminationGracePeriodSeconds" $pool.terminationGracePeriodSeconds }}
+{{- $labels := merge (dict "osf.io/celery-task-pool" "true") (default dict $values.podLabels) }}
+{{- $_ := set $values "podLabels" $labels }}
+{{- if hasKey $pools "affinity" }}
+  {{- $_ := set $values "affinity" $pools.affinity }}
+{{- end }}
+{{- $annotations := merge (dict "checksum/task-config-env" $taskConfigChecksum) (default dict $values.podAnnotations) }}
+{{- $_ := set $values "podAnnotations" $annotations }}
+{{- $priority := $pool.consumerPriorities | default dict }}
+{{- $env := list }}
+{{- range $entry := concat (default (list) $values.env) (default (list) $values.extraEnv) }}
+  {{- if not (hasKey $priority $entry.name) }}
+    {{- $env = append $env $entry }}
+  {{- end }}
+{{- end }}
+{{- range $key, $value := $priority }}
+  {{- $env = append $env (dict "name" $key "value" (toString $value)) }}
+{{- end }}
+{{- $_ := set $values "env" $env }}
+{{- $_ := unset $values "extraEnv" }}
+{{- $command := printf "exec su-exec www-data celery --app framework.celery_tasks worker --hostname \"$POD_NAME\" --without-gossip -Ofair --concurrency %d --loglevel %s --prefetch-multiplier=1 --queues %s" ($values.concurrency | int) ($values.logLevel | quote) (join "," $pool.queues | quote) }}
+{{- with $values.maxTasksPerChild }}
+  {{- $command = printf "%s --max-tasks-per-child %d" $command (. | int) }}
+{{- end }}
+{{- $_ := set $values "command" (list "/bin/bash" "-c" $command) }}
+{{- $statefulSet := include "cos-common.statefulset" $context | fromYaml }}
+{{- if hasKey $statefulSet "Error" }}
+  {{- fail (index $statefulSet "Error") }}
+{{- end }}
+{{- /* The KEDA HPA owns replicas after creation. Kubernetes defaults to one. */}}
+{{- $_ := unset $statefulSet.spec "replicas" }}
+---
+{{ toYaml $statefulSet }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "cos-common.selectorLabels" $context | nindent 4 }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $name }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ $name }}
+  minReplicaCount: {{ $pool.minReplicas }}
+  maxReplicaCount: {{ $pool.maxReplicas }}
+  {{- with $pool.scaleDown }}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          {{- toYaml . | nindent 10 }}
+  {{- end }}
+  triggers:
+    - type: rabbitmq
+      metricType: AverageValue
+      metadata:
+        protocol: http
+        mode: QueueLength
+        queueName: {{ $pool.scaleQueue | quote }}
+        value: {{ $pool.targetReadyMessagesPerPod | quote }}
+        excludeUnacknowledged: "true"
+      authenticationRef:
+        name: {{ $authName }}
+{{ end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "cos-common.fullname" (dict "root" . "name" "task-pools") }}
+spec:
+  minAvailable: "50%"
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "cos-common.chartName" (dict "root" .) }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      osf.io/celery-task-pool: "true"
+{{- end }}
